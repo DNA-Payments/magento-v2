@@ -13,6 +13,7 @@ use Dna\Payment\Model\Config as ModelConfig;
 use DNAPayments\DNAPayments;
 use DNAPayments\Util\RequestException;
 use Magento\Checkout\Model\Session;
+use Magento\Framework\Exception\AuthorizationException;
 use Magento\Framework\Exception\NoSuchEntityException;
 use Magento\Framework\Session\SessionManagerInterface;
 use Magento\Framework\UrlInterface;
@@ -20,7 +21,6 @@ use Magento\Sales\Api\OrderRepositoryInterface;
 use Magento\Sales\Model\Order;
 use Magento\Sales\Model\Order\Payment\Transaction;
 use Magento\Sales\Model\OrderFactory;
-use Magento\Setup\Exception;
 use Magento\Store\Model\StoreManagerInterface;
 use Magento\Vault\Api\PaymentTokenRepositoryInterface;
 use Magento\Framework\Encryption\EncryptorInterface;
@@ -101,6 +101,12 @@ class OrderManagement implements \Dna\Payment\Api\OrderManagementInterface
     protected $orderCollectionFactory;
     protected $dnaAnalytics;
 
+    /** @var TransactionStatus */
+    private $transactionStatus;
+
+    /** @var \Magento\Framework\App\ResourceConnection */
+    private $resourceConnection;
+
 
     public function __construct(
         OrderRepositoryInterface        $orderRepository,
@@ -123,7 +129,9 @@ class OrderManagement implements \Dna\Payment\Api\OrderManagementInterface
         CartRepositoryInterface         $cartRepository,
         CustomerSession                 $customerSession,
         OrderCollectionFactory          $orderCollectionFactory,
-        DnaAnalytics                    $dnaAnalytics
+        DnaAnalytics                    $dnaAnalytics,
+        TransactionStatus               $transactionStatus = null,
+        \Magento\Framework\App\ResourceConnection $resourceConnection = null
     )
     {
         $this->orderRepository = $orderRepository;
@@ -158,6 +166,10 @@ class OrderManagement implements \Dna\Payment\Api\OrderManagementInterface
         $this->customerSession = $customerSession;
         $this->orderCollectionFactory = $orderCollectionFactory;
         $this->dnaAnalytics = $dnaAnalytics;
+        $objectManager = \Magento\Framework\App\ObjectManager::getInstance();
+        $this->transactionStatus = $transactionStatus ?: $objectManager->get(TransactionStatus::class);
+        $this->resourceConnection = $resourceConnection
+            ?: $objectManager->get(\Magento\Framework\App\ResourceConnection::class);
     }
 
     public function getAddress($address)
@@ -194,12 +206,41 @@ class OrderManagement implements \Dna\Payment\Api\OrderManagementInterface
         $shippingTotal = round((float)$order->getShippingAmount(), 2);
         $taxTotal = round((float)$order->getTaxAmount(), 2);
 
+        // Magento's discount amount already includes the shipping discount, which is sent separately.
+        $shippingDiscount = round(abs((float)$order->getShippingDiscountAmount()), 2);
+        $itemDiscount = max(0, round(abs((float)$order->getDiscountAmount()) - $shippingDiscount, 2));
+
         return [
             'itemTotal' => ['totalAmount' => $productTotal],
             'shipping' => ['totalAmount' => $shippingTotal],
             'taxTotal' => ['totalAmount' => $taxTotal],
-            'discount' => ['totalAmount' => round(abs((float)$order->getDiscountAmount()), 2)],
-            'shippingDiscount' => ['totalAmount' => round(abs((float)$order->getShippingDiscountAmount()), 2)]
+            'discount' => ['totalAmount' => $itemDiscount],
+            'shippingDiscount' => ['totalAmount' => $shippingDiscount]
+        ];
+    }
+
+    /**
+     * Same breakdown as getAmountBreakDown() for an order, built from the quote totals
+     * (wallet payments are started before the order exists).
+     *
+     * @param CartInterface $quote
+     * @return array
+     */
+    public function getQuoteAmountBreakDown(CartInterface $quote)
+    {
+        // Totals are collected on the shipping address, or on the billing address for a virtual quote.
+        $address = $quote->isVirtual() ? $quote->getBillingAddress() : $quote->getShippingAddress();
+
+        // Magento's discount amount already includes the shipping discount, which is sent separately.
+        $shippingDiscount = round(abs((float)$address->getShippingDiscountAmount()), 2);
+        $itemDiscount = max(0, round(abs((float)$address->getDiscountAmount()) - $shippingDiscount, 2));
+
+        return [
+            'itemTotal' => ['totalAmount' => round((float)$quote->getSubtotal(), 2)],
+            'shipping' => ['totalAmount' => round((float)$address->getShippingAmount(), 2)],
+            'taxTotal' => ['totalAmount' => round((float)$address->getTaxAmount(), 2)],
+            'discount' => ['totalAmount' => $itemDiscount],
+            'shippingDiscount' => ['totalAmount' => $shippingDiscount]
         ];
     }
 
@@ -350,7 +391,11 @@ class OrderManagement implements \Dna\Payment\Api\OrderManagementInterface
      */
     public function getOrderPaymentData($orderId)
     {
-        $order = $this->orderRepository->get($orderId);
+        // Only the order placed in this visitor's checkout session.
+        $order = $this->checkoutSession->getLastRealOrder();
+        if (!$order || !$order->getId() || (int)$order->getId() !== (int)$orderId) {
+            throw new AuthorizationException(__('The order is not available.'));
+        }
         $result = $this->dnaPayment->auth($this->getAuthData($order));
         return [
             'paymentData' => $this->getPaymentData($order),
@@ -370,6 +415,9 @@ class OrderManagement implements \Dna\Payment\Api\OrderManagementInterface
     {
         if ($this->customerSession->isLoggedIn()) {
             $quote = $this->cartRepository->get($quoteId);
+            if ((int)$quote->getCustomerId() !== (int)$this->customerSession->getCustomerId()) {
+                throw new AuthorizationException(__('The quote is not available.'));
+            }
         } else {
             $quoteIdMask = $this->quoteIdMaskFactory->create()->load($quoteId, 'masked_id');
             $quote = $this->cartRepository->get($quoteIdMask->getQuoteId());
@@ -380,7 +428,7 @@ class OrderManagement implements \Dna\Payment\Api\OrderManagementInterface
         }
 
         $client_id = $this->isTestMode ? $this->config->getClientIdTest($this->storeId) : $this->config->getClientId($this->storeId);
-        $order_id = $this->generateOrderId($client_id);
+        $order_id = $this->generateWalletInvoiceId($quote->getId());
         $email    = $this->resolveEmail($quote);
 
         $authData = $this->dnaPayment->auth(
@@ -435,14 +483,7 @@ class OrderManagement implements \Dna\Payment\Api\OrderManagementInterface
                         ]
                     ]
                 ],
-                'amountBreakdown' => [
-                    'itemTotal' => ['totalAmount' => round(floatval($quote->getSubtotal()), 2)],
-                    'shipping' => ['totalAmount' => round(floatval($quote->getShippingAddress()->getShippingInclTax()), 2)],
-                    // TODO: get tax
-//                    'taxTotal' => ['totalAmount' => floatval($quote->getTaxAmount() ? $quote->getTaxAmount() : 0)],
-                    // TODO: get discount
-//                    'discount' => ['totalAmount' => abs($quote->getDiscountAmount())]
-                ],
+                'amountBreakdown' => $this->getQuoteAmountBreakDown($quote),
                 'orderLines' => [],
                 'merchantCustomData' => $this->convertDetailsToJSON([
                     'quoteId' => $quote->getId()
@@ -458,7 +499,8 @@ class OrderManagement implements \Dna\Payment\Api\OrderManagementInterface
             $response['paymentData']['orderLines'][] = [
                 'reference' => strval($item->getProductId()),
                 'name' => $item->getName(),
-                'quantity' => (int)$item->getQtyOrdered(),
+                // Quote items have qty; qty_ordered exists only on order items.
+                'quantity' => (int)$item->getQty(),
                 'unitPrice' => round((float)$item->getPrice(), 2),
                 'imageUrl' => $product->getMediaConfig()->getMediaUrl($product->getImage()),
                 'productUrl' => $product->getProductUrl(),
@@ -510,11 +552,49 @@ class OrderManagement implements \Dna\Payment\Api\OrderManagementInterface
      * @param string $client_id
      * @return string
      */
+    /**
+     * invoiceId for a wallet payment: 8 random hex characters plus an HMAC of them and the quote ID.
+     * DNA signs the invoiceId but not merchantCustomData, so the confirm webhook can check that
+     * the quoteId it carries is the one the payment was started for (S5).
+     *
+     * @param int|string $quoteId
+     * @return string
+     */
+    public function generateWalletInvoiceId($quoteId): string
+    {
+        $nonce = bin2hex(random_bytes(4));
+
+        return $nonce . $this->walletInvoiceMac($nonce, $quoteId);
+    }
+
+    /**
+     * @param mixed $invoiceId
+     * @param mixed $quoteId
+     * @return bool
+     */
+    private function isWalletInvoiceIdForQuote($invoiceId, $quoteId): bool
+    {
+        if (!is_string($invoiceId) || strlen($invoiceId) !== 24 || !is_scalar($quoteId)) {
+            return false;
+        }
+
+        return hash_equals($this->walletInvoiceMac(substr($invoiceId, 0, 8), $quoteId), substr($invoiceId, 8));
+    }
+
+    private function walletInvoiceMac(string $nonce, $quoteId): string
+    {
+        $secret = $this->isTestMode
+            ? $this->config->getClientSecretTest($this->storeId)
+            : $this->config->getClientSecret($this->storeId);
+
+        return substr(hash_hmac('sha256', $nonce . '|' . $quoteId, (string) $secret), 0, 16);
+    }
+
     public function generateOrderId($client_id): string
     {
         $timestamp = microtime(true);
-        $randomNumber = rand(1000, 9999);
-        $dataToHash = $client_id . $timestamp . $randomNumber;
+        $randomBytes = bin2hex(random_bytes(16));
+        $dataToHash = $client_id . $timestamp . $randomBytes;
 
         $hash = hash('sha256', $dataToHash, true);
 
@@ -529,6 +609,21 @@ class OrderManagement implements \Dna\Payment\Api\OrderManagementInterface
      * @return object
      **/
     public function getDnaDumbAuthData()
+    {
+        // Only for a visitor who is checking out (active cart with items).
+        $quote = $this->checkoutSession->getQuote();
+        if (!$quote || !$quote->getId() || !$quote->getIsActive() || !$quote->getItemsCount()) {
+            throw new AuthorizationException(__('No active cart.'));
+        }
+
+        return $this->createDumbAuthData();
+    }
+
+    /**
+     * Token for initialising hosted fields (storefront checkout and admin order creation).
+     * @return array
+     */
+    public function createDumbAuthData()
     {
         $auth = $this->dnaPayment->auth([
             'client_id' => $this->isTestMode ? $this->config->getClientIdTest($this->storeId) : $this->config->getClientId($this->storeId),
@@ -683,7 +778,7 @@ class OrderManagement implements \Dna\Payment\Api\OrderManagementInterface
     public function sendAnalytics() {
         try {
             if ($this->dnaAnalytics->hasHashChanged()) {
-                $authData = $this->getDnaDumbAuthData();
+                $authData = $this->createDumbAuthData();
                 $this->eventManager->dispatch('dna_payment_analytics_event',
                     [
                         'access_token' => $authData['accessToken'],
@@ -722,7 +817,7 @@ class OrderManagement implements \Dna\Payment\Api\OrderManagementInterface
      * @param string $cardholderName
      * @param string $merchantCustomData
      * @return void
-     * @throws Exception
+     * @throws \Exception
      */
     public function confirmOrder(
         $invoiceId,
@@ -751,8 +846,6 @@ class OrderManagement implements \Dna\Payment\Api\OrderManagementInterface
         $merchantCustomData = null
     )
     {
-        $this->sendAnalytics();
-
         $secret = $this->isTestMode ? $this->config->getClientSecretTest($this->storeId) : $this->config->getClientSecret($this->storeId);
         $isValidSignature = $this->isValidWebhookSignature([
             'id' => $id,
@@ -770,11 +863,28 @@ class OrderManagement implements \Dna\Payment\Api\OrderManagementInterface
         if (isset($merchantCustomDataJson['quoteId'])) {
             $quoteId = $merchantCustomDataJson['quoteId'];
 
+            // quoteId is not signed by DNA: accept it only if the signed invoiceId was issued for it.
+            if (!$this->isWalletInvoiceIdForQuote($invoiceId, $quoteId)) {
+                $this->dnaLogger->warning('DNA confirm webhook rejected: invoiceId was not issued for this quoteId', [
+                    'invoiceId' => $dna_order_number,
+                    'quoteId' => is_scalar($quoteId) ? $quoteId : null,
+                ]);
+                return $invoiceId;
+            }
+
             $orderCollection = $this->orderCollectionFactory->create()
                 ->addFieldToFilter('quote_id', $quoteId)
                 ->addFieldToFilter('state', ['neq' => \Magento\Sales\Model\Order::STATE_CANCELED])
                 ->setOrder('entity_id', \Magento\Framework\Data\Collection::SORT_ORDER_DESC);
             $order = $orderCollection->getFirstItem();
+
+            if (!$order || !$order->getId()) {
+                // Only a cancelled order is left: load it so the cancelled-order check below handles it (S6).
+                $order = $this->orderCollectionFactory->create()
+                    ->addFieldToFilter('quote_id', $quoteId)
+                    ->setOrder('entity_id', \Magento\Framework\Data\Collection::SORT_ORDER_DESC)
+                    ->getFirstItem();
+            }
 
             if (!$order || !$order->getId()) {
                 throw new \Exception('No order found with quote ID: ' . $quoteId);
@@ -797,9 +907,37 @@ class OrderManagement implements \Dna\Payment\Api\OrderManagementInterface
             return $invoiceId;
         }
 
+        if ($success && $order->getState() === Order::STATE_CANCELED) {
+            $this->dnaLogger->warning('DNA confirm webhook ignored: order is cancelled, manual review needed', [
+                'invoiceId' => $dna_order_number,
+                'orderId' => $order->getIncrementId(),
+                'transactionId' => $id,
+            ]);
+            $order
+                ->addStatusHistoryComment("DNA Payments reported a successful payment for this cancelled order. Transaction #$id. The order was not reopened, please review it and refund if needed.")
+                ->setIsCustomerNotified(false)
+                ->save();
+            return $invoiceId;
+        }
+
         if ($success) {
             // Same checks as WooCommerce 4.4.2: transaction id required, amount/currency must match the order.
             $this->assertWebhookMatchesOrder($order, $id, $amount, $currency);
+
+            if ($this->isTransactionUsedByAnotherOrder($id, $order)) {
+                $this->dnaLogger->warning('DNA confirm webhook rejected: transaction already belongs to another order', [
+                    'invoiceId' => $dna_order_number,
+                    'orderId' => $order->getIncrementId(),
+                    'transactionId' => $id,
+                ]);
+                return $invoiceId;
+            }
+
+            // settled is not signed: ask DNA what state the transaction is in.
+            $settled = $this->getSettledFromDna($order, $id, $dna_order_number);
+            if ($settled === null) {
+                return $invoiceId;
+            }
         }
 
         if ($isValidSignature && $success) {
@@ -855,6 +993,7 @@ class OrderManagement implements \Dna\Payment\Api\OrderManagementInterface
                         $this->setOrderStatus($invoiceId, Order::STATE_PAYMENT_REVIEW);
                     }
                     $this->sendEmail($invoiceId);
+                    $this->sendAnalytics();
 
                     $customerId = $order->getCustomerId();
 
@@ -919,6 +1058,83 @@ class OrderManagement implements \Dna\Payment\Api\OrderManagementInterface
      * @return void
      * @throws \Exception
      */
+    /**
+     * @param mixed $id
+     * @param Order $order
+     * @return bool
+     */
+    private function isTransactionUsedByAnotherOrder($id, Order $order): bool
+    {
+        $connection = $this->resourceConnection->getConnection();
+        $select = $connection->select()
+            ->from($this->resourceConnection->getTableName('sales_payment_transaction'), ['order_id'])
+            ->where('txn_id = ?', (string) $id)
+            ->where('order_id != ?', (int) $order->getId())
+            ->limit(1);
+
+        return (bool) $connection->fetchOne($select);
+    }
+
+    /**
+     * true for a captured payment (CHARGE), false for an authorisation (AUTH), null when the webhook
+     * must not be applied (unknown transaction, data that does not match, other states).
+     *
+     * @throws \Magento\Framework\Webapi\Exception 503 when DNA cannot be asked; the order stays pending.
+     */
+    private function getSettledFromDna(Order $order, $id, $dnaInvoiceId)
+    {
+        $context = ['orderId' => $order->getIncrementId(), 'transactionId' => $id];
+
+        try {
+            $transaction = $this->transactionStatus->getTransaction($order, $id);
+        } catch (\Throwable $e) {
+            $this->dnaLogger->error('DNA confirm webhook: DNA API unavailable, order left pending', $context + [
+                'error' => $e->getMessage(),
+            ]);
+            throw new \Magento\Framework\Webapi\Exception(__('Payment status could not be checked. Please retry.'), 0, 503);
+        }
+
+        if ($transaction === null) {
+            $this->dnaLogger->warning('DNA confirm webhook rejected: DNA does not know this transaction', $context);
+            return null;
+        }
+
+        $expectedAmount = number_format((float) $order->getGrandTotal(), 2, '.', '');
+        $dnaAmount = isset($transaction['amount']) && is_numeric($transaction['amount'])
+            ? number_format((float) $transaction['amount'], 2, '.', '')
+            : null;
+
+        if ((string) ($transaction['invoiceId'] ?? '') !== (string) $dnaInvoiceId
+            || $dnaAmount !== $expectedAmount
+            || strtoupper((string) ($transaction['currency'] ?? '')) !== strtoupper((string) $order->getOrderCurrencyCode())
+        ) {
+            $this->dnaLogger->warning('DNA confirm webhook rejected: DNA transaction does not match the order', $context + [
+                'dnaInvoiceId' => $transaction['invoiceId'] ?? null,
+                'dnaAmount' => $transaction['amount'] ?? null,
+                'dnaCurrency' => $transaction['currency'] ?? null,
+            ]);
+            return null;
+        }
+
+        $state = strtoupper((string) $transaction['transactionState']);
+        if ($state === 'CHARGE') {
+            return true;
+        }
+        if ($state === 'AUTH') {
+            return false;
+        }
+
+        $this->dnaLogger->warning('DNA confirm webhook not applied: unexpected DNA transaction state', $context + [
+            'state' => $state,
+        ]);
+        $order
+            ->addStatusHistoryComment("DNA Payments reported a successful payment, but DNA has transaction #$id in state $state. The order was not updated, please review it.")
+            ->setIsCustomerNotified(false)
+            ->save();
+
+        return null;
+    }
+
     private function assertWebhookMatchesOrder(Order $order, $id, $amount, $currency)
     {
         $reason = null;
@@ -963,7 +1179,7 @@ class OrderManagement implements \Dna\Payment\Api\OrderManagementInterface
      * @param string $paypalCaptureStatusReason
      * @param string $paypalOrderStatus
      * @return void
-     * @throws Exception
+     * @throws \Exception
      */
     public function failureOrder(
         $invoiceId,
@@ -1125,24 +1341,18 @@ class OrderManagement implements \Dna\Payment\Api\OrderManagementInterface
     public function restoreQuote($orderId = null)
     {
         try {
-            $order = null;
-
-            // If orderId passed from frontend, look up by entity ID
-            if ($orderId) {
-                try {
-                    $order = $this->orderRepository->get($orderId);
-                } catch (\Exception $e) {
-                    $this->dnaLogger->info('restoreQuote: order not found by entity ID, trying incrementId', ['orderId' => $orderId]);
-                    $order = Helpers::getOrderInfo($orderId);
-                }
-            }
-
-            // Fallback: use checkout session (works for browser/controller context)
-            if (!$order || !$order->getId()) {
-                $order = $this->checkoutSession->getLastRealOrder();
-            }
+            // Only the order placed in this visitor's checkout session; an orderId sent by the
+            // frontend is accepted only when it is that order (entity or increment ID).
+            $order = $this->checkoutSession->getLastRealOrder();
 
             if (!$order || !$order->getId()) {
+                return false;
+            }
+
+            if ($orderId && (string)$orderId !== (string)$order->getId() && (string)$orderId !== (string)$order->getIncrementId()) {
+                $this->dnaLogger->info('restoreQuote: orderId does not match the checkout session order', [
+                    'order_id' => $orderId,
+                ]);
                 return false;
             }
 

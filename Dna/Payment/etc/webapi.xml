@@ -6,18 +6,6 @@
             <resource ref="anonymous" />
         </resources>
     </route>
-    <route url="/V1/dna-payment/cancel-order" method="GET">
-        <service class="Dna\Payment\Api\OrderManagementInterface" method="cancelOrder"/>
-        <resources>
-            <resource ref="anonymous" />
-        </resources>
-    </route>
-    <route url="/V1/dna-payment/get-dna-payment-data" method="GET">
-        <service class="Dna\Payment\Api\OrderManagementInterface" method="getDnaPaymentData"/>
-        <resources>
-            <resource ref="anonymous" />
-        </resources>
-    </route>
     <route url="/V1/dna-payment/get-order-payment-data" method="GET">
         <service class="Dna\Payment\Api\OrderManagementInterface" method="getOrderPaymentData"/>
         <resources>
