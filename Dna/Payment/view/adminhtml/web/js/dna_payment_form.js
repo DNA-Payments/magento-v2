@@ -17,6 +17,7 @@ define([
     let orderId = null;
     let paymentResponse = null;
     let isLoading = false;
+    let urls = {};
 
     const $selector = $('#edit_form');
     const startLoader = () => {
@@ -168,6 +169,7 @@ define([
         },
 
         _create: function() {
+            urls = { authData: this.options.authDataUrl, paymentData: this.options.paymentDataUrl };
             this.options.paymentMethod = window.order.paymentMethod;
             $selector.on('changePaymentMethod', this._setPlaceOrderHandler.bind(this));
             this._prepare();
@@ -176,7 +178,7 @@ define([
 
     const fetchDumbToken = () => {
         return new Promise((resolve, reject) => {
-            storage.get('/rest/V1/dna-payment/get-dna-dumb-auth-data')
+            $.ajax({ url: urls.authData, type: 'get', dataType: 'json' })
                 .done((res) => {
                     const result = (function() {
                         if (Array.isArray(res)) {
@@ -198,8 +200,10 @@ define([
     const fetchPaymentData = (orderId) => {
         return new Promise((resolve, reject) => {
                 $.ajax({
-                    url: '/rest/V1/dna-payment/get-dna-payment-data?orderId=' + orderId,
+                    url: urls.paymentData,
+                    data: { orderId: orderId },
                     type: 'get',
+                    dataType: 'json',
                     success: function (res) {
                         const { paymentData, auth, adminOrderViewUrl } = (function() {
                             if (Array.isArray(res)) {
@@ -216,22 +220,6 @@ define([
                     }
                 })
         })
-    }
-
-    const cancelOrder = (orderId) => {
-        return new Promise((resolve, reject) => {
-            $.ajax({
-                url: '/rest/V1/dna-payment/cancel-order?orderId=' + orderId,
-                type: 'get',
-                success: function (res) {
-                    resolve();
-                },
-                error: function (err) {
-                    console.error(err);
-                    reject(err);
-                }
-            });
-        });
     }
 
     const createOrder = (self) => {

@@ -136,6 +136,57 @@ class TransactionStatus
         return $this->unknown($order, 'payment in progress or unrecognised state');
     }
 
+    /**
+     * The transaction as DNA has it, for checking a webhook against DNA instead of trusting
+     * its unsigned fields (S5). Same endpoint as the OpenCart and PrestaShop modules.
+     *
+     * @return array|null The transaction, or null when DNA does not know this id.
+     * @throws \RuntimeException When DNA could not be asked or answered with something unexpected.
+     */
+    public function getTransaction(Order $order, $transactionId)
+    {
+        $storeId = $order->getStoreId();
+        $isTestMode = $this->config->getTestMode($storeId);
+
+        try {
+            $http = new Client([
+                'connect_timeout' => self::CONNECT_TIMEOUT_SECONDS,
+                'timeout' => self::REQUEST_TIMEOUT_SECONDS,
+            ]);
+            $token = json_decode((string) $http->post(
+                $isTestMode ? 'https://test-oauth.dnapayments.com/oauth2/token' : 'https://oauth.dnapayments.com/oauth2/token',
+                ['form_params' => [
+                    'grant_type' => 'client_credentials',
+                    'scope' => 'webapi',
+                    'client_id' => $isTestMode ? $this->config->getClientIdTest($storeId) : $this->config->getClientId($storeId),
+                    'client_secret' => $isTestMode ? $this->config->getClientSecretTest($storeId) : $this->config->getClientSecret($storeId),
+                ]]
+            )->getBody(), true);
+            $transaction = json_decode((string) $http->get(
+                ($isTestMode ? 'https://test-api.dnapayments.com' : 'https://api.dnapayments.com')
+                    . '/transaction/' . rawurlencode((string) $transactionId) . '/search',
+                ['headers' => [
+                    'Authorization' => 'Bearer ' . ($token['access_token'] ?? ''),
+                    'Accept' => 'application/json',
+                ]]
+            )->getBody(), true);
+        } catch (\GuzzleHttp\Exception\ClientException $e) {
+            // DNA answers 400 for an id it cannot look up and 404 for one it does not have.
+            if (in_array($e->getCode(), [400, 404], true)) {
+                return null;
+            }
+            throw new \RuntimeException('DNA transaction request failed: HTTP ' . $e->getCode(), 0, $e);
+        } catch (\Throwable $e) {
+            throw new \RuntimeException('DNA transaction request failed: ' . get_class($e), 0, $e);
+        }
+
+        if (!is_array($transaction) || !isset($transaction['transactionState'])) {
+            throw new \RuntimeException('Unexpected DNA transaction response');
+        }
+
+        return $transaction;
+    }
+
     private function unknown(Order $order, $reason)
     {
         $this->dnaLogger->warning('DNA transaction status unknown', [

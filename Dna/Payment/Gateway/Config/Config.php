@@ -3,6 +3,8 @@
 namespace Dna\Payment\Gateway\Config;
 
 use Magento\Framework\App\Config\ScopeConfigInterface;
+use Magento\Framework\App\ObjectManager;
+use Magento\Framework\Encryption\EncryptorInterface;
 use Magento\Store\Model\ScopeInterface;
 
 class Config extends \Magento\Payment\Gateway\Config\Config
@@ -25,20 +27,28 @@ class Config extends \Magento\Payment\Gateway\Config\Config
     protected $scopeConfig;
 
     /**
+     * @var EncryptorInterface
+     */
+    private $encryptor;
+
+    /**
      * DNA config constructor
      *
      * @param ScopeConfigInterface $scopeConfig
      * @param string|null $methodCode
      * @param string $pathPattern
+     * @param EncryptorInterface|null $encryptor
      */
     public function __construct(
         ScopeConfigInterface $scopeConfig,
         string $methodCode = null,
-        string $pathPattern = self::DEFAULT_PATH_PATTERN
+        string $pathPattern = self::DEFAULT_PATH_PATTERN,
+        EncryptorInterface $encryptor = null
     ) {
         parent::__construct($scopeConfig, $methodCode, $pathPattern);
 
         $this->scopeConfig = $scopeConfig;
+        $this->encryptor = $encryptor ?: ObjectManager::getInstance()->get(EncryptorInterface::class);
     }
 
     public function isActive($storeId = null)
@@ -57,7 +67,7 @@ class Config extends \Magento\Payment\Gateway\Config\Config
 
     public function getClientSecret($storeId = null)
     {
-        return $this->getValue(Config::KEY_CLIENT_SECRET, $storeId);
+        return $this->decryptSecret($this->getValue(Config::KEY_CLIENT_SECRET, $storeId));
     }
 
     public function getBackLink($storeId = null)
@@ -97,7 +107,27 @@ class Config extends \Magento\Payment\Gateway\Config\Config
 
     public function getClientSecretTest($storeId = null)
     {
-        return $this->getValue(Config::KEY_CLIENT_SECRET_TEST, $storeId);
+        return $this->decryptSecret($this->getValue(Config::KEY_CLIENT_SECRET_TEST, $storeId));
+    }
+
+    /**
+     * Secrets are stored encrypted by the Encrypted backend model. A value that is not in
+     * Magento's encrypted format ("<key version>:<cipher version>:<data>") is still plain text,
+     * e.g. set via env.php or config:set before the upgrade, and is returned as is.
+     *
+     * @param mixed $value
+     * @return string|null
+     */
+    private function decryptSecret($value)
+    {
+        if ($value === null || $value === '') {
+            return $value;
+        }
+        if (!preg_match('/^\d+:\d+:/', (string)$value)) {
+            return $value;
+        }
+
+        return $this->encryptor->decrypt($value);
     }
 
     public function getOrderSuccessStatus()

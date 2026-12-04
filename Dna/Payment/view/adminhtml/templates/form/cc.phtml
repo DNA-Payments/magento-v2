@@ -12,7 +12,9 @@ $code = $block->getMethodCode();
     id="payment_form_<?= $block->escapeHtmlAttr($code) ?>"
     style="display:none;"
     data-mage-init='{ "dnaPaymentForm": {
-        "code": "<?= $block->escapeHtmlAttr($code) ?>"
+        "code": "<?= $block->escapeHtmlAttr($code) ?>",
+        "authDataUrl": "<?= $block->escapeJs($block->escapeUrl($block->getUrl('dnapayment/order/authData'))) ?>",
+        "paymentDataUrl": "<?= $block->escapeJs($block->escapeUrl($block->getUrl('dnapayment/order/paymentData'))) ?>"
     } }'
 >
     <div id="<?= $block->escapeHtmlAttr($code) ?>_hosted-fields" style="display:none;">
